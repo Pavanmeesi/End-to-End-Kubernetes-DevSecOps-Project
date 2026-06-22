@@ -1,0 +1,114 @@
+name: Tetris V1 CI/CD
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - 'Tetris-V1/**'
+      - '.github/workflows/tetris-v1.yml'
+  workflow_dispatch:
+
+env:
+  IMAGE_NAME: avian19/tetrisv1
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '16'
+          cache: 'npm'
+          cache-dependency-path: Tetris-V1/package-lock.json
+
+      - name: Install dependencies
+        working-directory: Tetris-V1
+        run: npm install
+
+      - name: SonarQube scan
+        uses: SonarSource/sonarqube-scan-action@v5
+        with:
+          projectBaseDir: Tetris-V1
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+      - name: SonarQube quality gate
+        uses: SonarSource/sonarqube-quality-gate-action@v1
+        with:
+          scanMetadataReportFile: Tetris-V1/.scannerwork/report-task.txt
+        env:
+          SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+          SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+      - name: OWASP Dependency-Check
+        uses: dependency-check/Dependency-Check_Action@main
+        with:
+          project: tetris-v1
+          path: Tetris-V1
+          format: XML
+          args: --disableYarnAudit --disableNodeAudit
+
+      - name: Upload OWASP report
+        uses: actions/upload-artifact@v4
+        with:
+          name: owasp-report-v1
+          path: reports/dependency-check-report.xml
+
+      - name: Trivy filesystem scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: fs
+          scan-ref: Tetris-V1
+          output: trivyfs-v1.txt
+
+      - name: Upload Trivy FS report
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-fs-report-v1
+          path: trivyfs-v1.txt
+
+      - name: Log in to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: Tetris-V1
+          push: true
+          tags: |
+            ${{ env.IMAGE_NAME }}:${{ github.run_number }}
+            ${{ env.IMAGE_NAME }}:latest
+
+      - name: Trivy image scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          image-ref: ${{ env.IMAGE_NAME }}:${{ github.run_number }}
+          output: trivyimage-v1.txt
+
+      - name: Upload Trivy image report
+        uses: actions/upload-artifact@v4
+        with:
+          name: trivy-image-report-v1
+          path: trivyimage-v1.txt
+
+      - name: Update deployment manifest
+        run: |
+          imageTag=$(grep -oP '(?<=tetrisv1:)[^ ]+' Manifest-file/deployment-service.yml)
+          sed -i "s/tetrisv1:${imageTag}/tetrisv1:${{ github.run_number }}/" Manifest-file/deployment-service.yml
+          git config user.email "github-actions@github.com"
+          git config user.name "github-actions"
+          git add Manifest-file/deployment-service.yml
+          git commit -m "Update deployment image to version ${{ github.run_number }}"
+          git push https://${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }} HEAD:master
